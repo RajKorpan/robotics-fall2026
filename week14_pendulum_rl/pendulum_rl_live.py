@@ -470,11 +470,9 @@ DEMO_EPSILON = 0.9
 DEMO_EPSILON_MIN = 0.05
 DEMO_Q_BINS = 6
 
-# The reward-design exercise needs training strong enough that a genuinely good
-# reward reliably balances (so students can trust what they see). Tabular
-# Q-learning on the 4D state needs more bins and more episodes than the snappy
-# observation/action demos use.
 REWARD_LESSON_EPISODES = 1000
+# A fall does not end the third training run's episodes, so cap their count.
+REWARD_LESSON_FALL_ALLOWED_EPISODES = 125
 REWARD_LESSON_Q_BINS = 10
 REWARD_LESSON_LEARNING_RATE = 0.1
 REWARD_LESSON_EPSILON_MIN = 0.01
@@ -1352,6 +1350,7 @@ def evaluate_policy(
     seed: int,
     render: bool = False,
     sleep_limit: int | None = None,
+    frame_stride: int = 1,
 ) -> tuple[float, float, int, list[Any]]:
     env = make_env(render=render)
     obs = reset_env(env, result.settings, seed)
@@ -1360,7 +1359,7 @@ def evaluate_policy(
     frames: list[Any] = []
 
     for step in range(result.settings.max_steps):
-        if render:
+        if render and step % frame_stride == 0:
             frame = env.render()
             frames.append(frame)
 
@@ -1660,25 +1659,31 @@ def request_streamlit_rerun(st: Any) -> None:
 
 def set_app_stage(st: Any, stage: str) -> None:
     st.session_state["app_stage"] = stage
+    st.session_state["page_navigation_count"] = st.session_state.get("page_navigation_count", 0) + 1
     st.session_state["scroll_to_top_pending"] = True
     request_streamlit_rerun(st)
 
 
 def scroll_to_top_if_requested(st: Any) -> None:
-    if not st.session_state.pop("scroll_to_top_pending", False):
+    page_changed = st.session_state.pop("scroll_to_top_pending", False)
+    st.session_state["scrolling_to_page_start"] = page_changed
+    if not page_changed:
         return
     st.html(
         """
-        <script>
-        function scrollToTop() {
-          window.scrollTo({ top: 0, left: 0, behavior: "instant" });
-          document.documentElement.scrollTop = 0;
-          document.body.scrollTop = 0;
-        }
-        setTimeout(scrollToTop, 30);
-        setTimeout(scrollToTop, 180);
+        <script data-navigation="__NAVIGATION_COUNT__">
+        (() => {
+          function scrollToTop() {
+            const main = document.querySelector('[data-testid="stMain"]');
+            if (main) main.scrollTop = 0;
+            window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+          }
+          requestAnimationFrame(scrollToTop);
+          setTimeout(scrollToTop, 80);
+          setTimeout(scrollToTop, 250);
+        })();
         </script>
-        """,
+        """.replace("__NAVIGATION_COUNT__", str(st.session_state.get("page_navigation_count", 0))),
         unsafe_allow_javascript=True,
     )
 
@@ -1767,18 +1772,13 @@ def render_intro_page(st: Any) -> None:
         unsafe_allow_html=True,
     )
 
-    left, tutorial_column, skip_column, right = st.columns([0.7, 1.2, 1.2, 0.7])
+    _, tutorial_column, _ = st.columns([1, 1.2, 1])
     with tutorial_column:
         st.markdown('<span class="intro-start-button"></span>', unsafe_allow_html=True)
         if st.button("Start tutorial", type="primary", use_container_width=True):
             st.session_state["tutorial_enabled"] = True
             st.session_state["tutorial_step"] = 0
             set_app_stage(st, "rl_concepts")
-    with skip_column:
-        st.markdown('<span class="intro-start-button"></span>', unsafe_allow_html=True)
-        if st.button("Skip to activity", use_container_width=True):
-            st.session_state["tutorial_enabled"] = False
-            set_app_stage(st, "lab")
 
 
 def render_background_page(st: Any) -> None:
@@ -1817,22 +1817,9 @@ def render_background_page(st: Any) -> None:
             "the tiny grid view, force choices replace arrows, and reward still does the teaching."
         ),
     )
-    background_checkin = render_reflective_checkin(
-        st,
-        key="background_design_parts",
-        title="Map the loop to this lab",
-        prompt="For this pendulum, name one observation, one action, and one reward signal.",
-        placeholder="Example: observation = pole angle; action = push right; reward = +1 for staying balanced.",
-        required=True,
-    )
-    left, center, right = st.columns([1, 1.2, 1])
+    _, center, _ = st.columns([1, 1.2, 1])
     with center:
-        if st.button(
-            "Continue",
-            type="primary",
-            use_container_width=True,
-            disabled=not background_checkin["complete"],
-        ):
+        if st.button("Meet the pendulum", type="primary", use_container_width=True):
             set_app_stage(st, "pendulum_intro")
 
 
@@ -1940,6 +1927,7 @@ def build_controlled_demo_run(
     learning_rate: float | None = None,
     epsilon_min: float | None = None,
     terminate_on_angle: bool = True,
+    compare_upright: bool = False,
 ) -> dict[str, Any]:
     settings = TrainSettings(
         algorithm="Q-learning",
@@ -1963,23 +1951,20 @@ def build_controlled_demo_run(
     result = train_q_learning(
         settings, reward_weights or CONTROLLED_DEMO_REWARD_WEIGHTS, label="Demo"
     )
-    _, env_score, _, frames = evaluate_policy(
-        result,
-        seed=seed + 200,
-        render=True,
-        sleep_limit=180,
-    )
-    # When the episode never ends early (lazy-agent demo), step count no longer
-    # tells us whether the pole is up. Measure how much of an evaluation episode
-    # the pole actually stays near upright.
-    upright_fraction = _measure_upright_fraction(result, seed=seed + 311)
+    if compare_upright:
+        gif_bytes, upright_fraction = _render_policy_no_terminate(result, seed + 200)
+        env_score = None
+    else:
+        _, env_score, _, frames = evaluate_policy(result, seed=seed + 200, render=True, sleep_limit=180)
+        gif_bytes = frames_to_gif(frames, fps=30)
+        upright_fraction = _measure_upright_fraction(result, seed=seed + 311)
     return {
         "version": CONTROLLED_DEMO_VERSION,
         "features": features,
         "action_forces": action_forces,
         "score": env_score,
         "upright_fraction": upright_fraction,
-        "gif_bytes": frames_to_gif(frames, fps=30),
+        "gif_bytes": gif_bytes,
         # Per-episode total shaped reward (what the agent is optimizing), for the
         # reward-over-training curve.
         "reward_curve": list(result.returns),
@@ -1989,82 +1974,19 @@ def build_controlled_demo_run(
 
 
 def _render_policy_no_terminate(result: TrainingResult, seed: int) -> tuple[bytes, float]:
-    """Render a trained policy in an environment where the pole is allowed to
-    fall without ending the episode, and report its upright fraction. Lets us
-    show a good agent and a lazy agent side by side in the same world.
-
-    Both start from the same small tilt so the difference is obvious right away:
-    the good agent corrects it and holds; the lazy agent lets it topple."""
+    """Use a shared starting tilt and allow falls in each reward replay."""
     import copy
 
     eval_result = copy.copy(result)
     eval_settings = copy.copy(result.settings)
     eval_settings.terminate_on_angle = False
+    eval_settings.max_steps = min(eval_settings.max_steps, 150)
     # A visible starting lean (~9 degrees) so the contrast shows from frame one.
     eval_settings.initial_state = (0.0, 0.0, 0.16, 0.0)
     eval_result.settings = eval_settings
-    _, _, _, frames = evaluate_policy(eval_result, seed=seed, render=True, sleep_limit=200)
+    _, _, _, frames = evaluate_policy(eval_result, seed=seed, render=True)
     upright = _measure_upright_fraction(eval_result, seed=seed)
     return (frames_to_gif(frames, fps=30) if frames else b""), upright
-
-
-def build_lazy_comparison(*, seed: int = 21) -> dict[str, Any]:
-    """For the lazy-agent step: train a good (+1 alive) policy and a lazy
-    (+10 alive) policy, then render BOTH in the same fall-allowed environment so
-    students can directly compare a balancing agent with one that gives up."""
-    base_penalties = [
-        {"signal": "cart_position", "factor": -1.0, "transform": "abs", "scale": "unit"},
-        {"signal": "pole_angular_velocity", "factor": -1.0, "transform": "abs", "scale": "unit"},
-    ]
-    good_reward = {"reward_terms": [{"signal": "alive", "factor": 1.0, "scale": "unit"}] + base_penalties}
-    lazy_reward = {"reward_terms": [{"signal": "alive", "factor": 10.0, "scale": "unit"}] + base_penalties}
-
-    def train(reward: dict[str, Any], terminate: bool) -> TrainingResult:
-        settings = TrainSettings(
-            algorithm="Q-learning",
-            episodes=REWARD_LESSON_EPISODES,
-            max_steps=DEMO_MAX_STEPS,
-            learning_rate=REWARD_LESSON_LEARNING_RATE,
-            gamma=DEMO_GAMMA,
-            epsilon=DEMO_EPSILON,
-            epsilon_min=REWARD_LESSON_EPSILON_MIN,
-            seed=seed,
-            q_bins_per_feature=REWARD_LESSON_Q_BINS,
-            observation_features=DEFAULT_OBSERVATION_FEATURES,
-            action_forces=ACTION_PRESETS["Standard left/right"],
-            initial_state=(0.0, 0.0, 0.0, 0.0),
-            terminate_on_angle=terminate,
-        )
-        return train_q_learning(settings, reward, label="Demo")
-
-    # Good agent learned WITH the fall cutoff (step 2); lazy agent learned with
-    # the cutoff removed and a huge alive bonus (step 3).
-    good_result = train(good_reward, True)
-    lazy_result = train(lazy_reward, False)
-    good_gif, good_up = _render_policy_no_terminate(good_result, seed + 200)
-    lazy_gif, lazy_up = _render_policy_no_terminate(lazy_result, seed + 200)
-    return {
-        "version": CONTROLLED_DEMO_VERSION,
-        "good_gif": good_gif,
-        "good_upright": good_up,
-        "good_curve": list(good_result.returns),
-        "lazy_gif": lazy_gif,
-        "lazy_upright": lazy_up,
-        "lazy_curve": list(lazy_result.returns),
-    }
-
-
-# Bump when the lazy-comparison rendering/measurement logic changes, so stale
-# cached results (e.g. a lazy clip mislabeled as 100% upright) are rebuilt.
-LAZY_COMPARISON_VERSION = "lazy-cmp-v3-curves"
-
-
-def cached_lazy_comparison(st: Any, *, seed: int = 21) -> dict[str, Any]:
-    cache = st.session_state.setdefault("controlled_lazy_comparison_cache", {})
-    key = (CONTROLLED_DEMO_VERSION, LAZY_COMPARISON_VERSION, seed)
-    if key not in cache:
-        cache[key] = build_lazy_comparison(seed=seed)
-    return dict(cache[key])
 
 
 def _measure_upright_fraction(result: TrainingResult, seed: int) -> float:
@@ -2107,12 +2029,13 @@ def cached_controlled_demo_run(
     learning_rate: float | None = None,
     epsilon_min: float | None = None,
     terminate_on_angle: bool = True,
+    compare_upright: bool = False,
 ) -> dict[str, Any]:
     cache = st.session_state.setdefault(cache_name, {})
     reward_key = json.dumps(reward_weights, sort_keys=True) if reward_weights else ""
     key = (
         CONTROLLED_DEMO_VERSION, features, action_forces, seed, reward_key,
-        episodes, q_bins, learning_rate, epsilon_min, terminate_on_angle,
+        episodes, q_bins, learning_rate, epsilon_min, terminate_on_angle, compare_upright,
     )
     if key not in cache:
         cache[key] = build_controlled_demo_run(
@@ -2125,6 +2048,7 @@ def cached_controlled_demo_run(
             learning_rate=learning_rate,
             epsilon_min=epsilon_min,
             terminate_on_angle=terminate_on_angle,
+            compare_upright=compare_upright,
         )
     return dict(cache[key])
 
@@ -2286,7 +2210,7 @@ def render_reflective_checkin(
     prompt: str,
     label: str = "Reflect",
     choices: tuple[str, ...] = (),
-    note_label: str = "What did you notice?",
+    note_label: str | None = "What did you notice?",
     placeholder: str = "",
     help_text: str = "",
     required: bool = False,
@@ -2324,12 +2248,13 @@ def render_reflective_checkin(
             horizontal=True,
             label_visibility="collapsed",
         )
-    st.text_area(
-        note_label,
-        key=reflective_checkin_state_key(key, "note"),
-        height=90,
-        placeholder=placeholder,
-    )
+    if note_label is not None:
+        st.text_area(
+            note_label,
+            key=reflective_checkin_state_key(key, "note"),
+            height=90,
+            placeholder=placeholder,
+        )
     response = reflective_checkin_response(st, key)
     if required and not response["complete"]:
         st.caption("Answer this check-in to continue.")
@@ -2534,7 +2459,7 @@ def render_observation_slideshow_page(st: Any) -> None:
     st.markdown(
         """
         <div class="lab-snippet">
-            <div class="lab-snippet-title">In the lab, students change observations by dragging them into the agent's observation box.</div>
+            <div class="lab-snippet-title">Example: an agent that sees only cart position and pole angle</div>
             <div class="lab-snippet-row">
                 <div class="lab-snippet-panel">
                     <div class="lab-snippet-label">Observation pool</div>
@@ -2567,6 +2492,7 @@ def render_observation_slideshow_page(st: Any) -> None:
 
     st.markdown(GUIDED_PROMPT_STYLE, unsafe_allow_html=True)
     st.subheader("Experiment: what does the agent need to see?")
+    st.write("In the interactive **Agent observations** panel below, drag the observations you want the agent to use into the box. Then click **Train with these observations** to see how it balances.")
     st.markdown(
         '<div class="observation-slide-note">Same fixed Q-learning notebook update and the same reward'
         ' (<strong>cos(pole angle) + cos(cart position)</strong> &mdash; reward an upright pole'
@@ -2589,15 +2515,10 @@ def render_observation_slideshow_page(st: Any) -> None:
         st.session_state["observation_demo_builder_touched"] = False
         st.session_state["observation_demo_builder_version"] = "empty-v3"
 
-    # Track every observation combination the student has actually trained.
-    runs_done: dict[frozenset[str], float] = st.session_state.setdefault(
-        "observation_demo_runs_done", {}
-    )
-    trained_full = frozenset(ALL_OBSERVATION_FEATURES) in runs_done
-    trained_without_angle = any(
-        "pole_angle" not in combo and combo for combo in runs_done
-    )
-    trained_free = trained_full and trained_without_angle and len(runs_done) >= 3
+    guided_runs = st.session_state.setdefault("observation_demo_guided_runs", {})
+    trained_full = "full" in guided_runs
+    trained_without_angle = "without_angle" in guided_runs
+    trained_free = "free" in guided_runs
 
     # Which step is the student currently on (drives the prompt and the check).
     if not trained_full:
@@ -2609,19 +2530,7 @@ def render_observation_slideshow_page(st: Any) -> None:
     else:
         current_step = "done"
 
-    # Show the result of the last Train click and keep it on screen until the
-    # next Train click overwrites it, so a "not yet" message stays put while the
-    # student fixes their selection instead of flickering away.
-    feedback = st.session_state.get("observation_demo_feedback")
-    if feedback:
-        tone = feedback.get("tone", "info")
-        if tone == "success":
-            st.success(feedback["text"])
-        else:
-            st.warning(feedback["text"])
-
     # Decide which guided step the student is on.
-    observation_reflection_complete = False
     if not trained_full:
         render_guided_prompt(
             st,
@@ -2650,51 +2559,6 @@ def render_observation_slideshow_page(st: Any) -> None:
             " the cart. <strong>Say out loud how you think it will behave</strong>, then train and"
             " see if your prediction was right.",
         )
-    else:
-        render_guided_prompt(
-            st,
-            step_label="Nice work",
-            title="More observations is not always better.",
-            body="You may have noticed something surprising: removing an observation sometimes"
-            " makes the agent do <strong>better</strong>, not worse. Two reasons:<br><br>"
-            "<strong>1. Size.</strong> Each observation you add multiplies the size of the"
-            " Q-table notebook the agent has to fill in (with a 6-bin grid, 2 observations = 36 cells,"
-            " but 4 observations = 1296). With the same training budget, more observations can"
-            " mean each situation is visited less and learned worse &mdash; an extra signal can"
-            " act like <strong>noise</strong>.<br><br>"
-            "<strong>2. Some signals are harder to read patterns from.</strong> Pole angle and"
-            " cart position both swing from positive to negative as they cross the center"
-            " (upright pole, centered cart). The agent has to learn that a value and its"
-            " mirror-image opposite call for <em>opposite</em> actions &mdash; lean right, push"
-            " right; lean left, push left &mdash; and the bin grid splits those two sides right"
-            " at the boundary. That sign-flipping pattern is trickier to pin down than a"
-            " smoother, less symmetric signal.<br><br>"
-            "<strong>3. One signal can stand in for another.</strong> For the simple goal of"
-            " &lsquo;balance as long as possible,&rsquo; pole <em>velocity</em> is almost as"
-            " useful as pole <em>angle</em>. The pole is falling in whatever direction it is"
-            " rotating, so the agent can just learn to push the cart toward the pole&rsquo;s spin"
-            " to catch it &mdash; without ever being told the exact angle. Look back at step 2:"
-            " you took pole angle <em>out</em>, and the agent struggled. But if you had left"
-            " <strong>pole velocity</strong> in, it might have balanced anyway, because velocity"
-            " carries much of the same &lsquo;which way is it tipping?&rsquo; information. (Try"
-            " it: remove pole angle but keep pole velocity.) The best observation"
-            " set depends on the task, not just on how much information you can pile on.<br><br>"
-            "The <strong>right</strong> observations matter more than the <strong>most</strong>"
-            " observations. Continue to learn about <strong>actions</strong>.",
-            tone="success",
-        )
-        observation_reflection = render_reflective_checkin(
-            st,
-            key="observation_demo_takeaway",
-            title="Observation tradeoff",
-            prompt=(
-                "Did your best run use all four observations? Give one reason extra "
-                "observations can help or hurt Q-learning."
-            ),
-            placeholder="Extra observations helped because... / hurt because...",
-            required=True,
-        )
-        observation_reflection_complete = bool(observation_reflection["complete"])
 
     selected_features = list(st.session_state["observation_demo_builder_features"])
     playground_columns = st.columns([1, 1])
@@ -2727,6 +2591,12 @@ def render_observation_slideshow_page(st: Any) -> None:
             st.session_state["observation_demo_train_requested"] = True
         if not selected_features:
             st.caption("Drag at least one observation into the box before training.")
+        feedback = st.session_state.get("observation_demo_feedback")
+        if feedback:
+            if feedback["tone"] == "success":
+                st.success(feedback["text"])
+            else:
+                st.warning(feedback["text"])
 
     with playground_columns[1]:
         # Train on the features currently in the box. The latch lets the click
@@ -2751,14 +2621,12 @@ def render_observation_slideshow_page(st: Any) -> None:
                 )
             st.session_state["observation_demo_playground_run"] = run_result
             feature_set = frozenset(features_for_run)
-            already_seen = feature_set in runs_done
-            runs_done[feature_set] = float(run_result.get("score", 0.0))
+            already_seen = any(feature_set == frozenset(row["features"]) for row in guided_runs.values())
 
             # Check this specific run against the step the student was on and
             # report back exactly what happened.
             count = len(features_for_run)
             names = ", ".join(OBSERVATION_LABELS[f] for f in features_for_run)
-            has_angle = "pole_angle" in feature_set
             if current_step == "full":
                 if feature_set == frozenset(ALL_OBSERVATION_FEATURES):
                     msg = (f"✓ Step 1 complete — you trained with all 4 observations "
@@ -2769,18 +2637,18 @@ def render_observation_slideshow_page(st: Any) -> None:
                            f"({names}). Step 1 needs all 4 — drag in every observation, then train.")
                     tone = "warn"
             elif current_step == "without_angle":
-                if not has_angle:
+                if feature_set == frozenset(ALL_OBSERVATION_FEATURES) - {"pole_angle"}:
                     msg = (f"✓ Step 2 complete — you trained without pole angle "
                            f"({names}). Now try any different combination for step 3.")
                     tone = "success"
                 else:
-                    msg = ("Not step 2 yet: pole angle is still in the box. Drag pole "
-                           "angle OUT so the agent cannot see it, then train.")
+                    msg = ("Not step 2 yet: keep cart position, cart velocity, and pole spin. "
+                           "Leave pole angle out so you test one change, then train again.")
                     tone = "warn"
             elif current_step == "free":
                 if not already_seen:
                     msg = (f"✓ Step 3 complete — you tried a new combination "
-                           f"({names}). All experiments done; continue to actions.")
+                           f"({names}). Compare your three runs below.")
                     tone = "success"
                 else:
                     msg = (f"That combination ({names}) was already trained. Step 3 "
@@ -2790,6 +2658,8 @@ def render_observation_slideshow_page(st: Any) -> None:
                 msg = (f"Trained with {count} observation(s): {names}. "
                        "You've finished all three experiments — explore freely.")
                 tone = "success"
+            if tone == "success" and current_step != "done":
+                guided_runs[current_step] = {"features": features_for_run, "score": float(run_result["score"])}
             st.session_state["observation_demo_feedback"] = {"text": msg, "tone": tone}
             # Rerun so the prompt and feedback update on this single click.
             request_streamlit_rerun(st)
@@ -2812,7 +2682,43 @@ def render_observation_slideshow_page(st: Any) -> None:
         else:
             st.info("Train once to see this observation choice in action.")
 
-    can_continue = trained_full and trained_without_angle and trained_free and observation_reflection_complete
+    st.subheader("Compare your observation runs")
+    comparison = []
+    for step, label in (("full", "1. All four observations"), ("without_angle", "2. Without pole angle"),
+                        ("free", "3. Your own combination")):
+        recorded = guided_runs.get(step)
+        comparison.append({
+            "Training session": label,
+            "Agent observations": ", ".join(OBSERVATION_LABELS[feature] for feature in recorded["features"]) if recorded else "Awaiting training",
+            "Balanced steps": f"{round(recorded['score']):d} of {DEMO_MAX_STEPS}" if recorded else "—",
+        })
+    st.table(comparison)
+    observation_reflection_complete = False
+    if trained_free:
+        render_guided_prompt(
+            st,
+            step_label="What the comparison shows",
+            title="More observations can help or hurt learning",
+            body=(
+                "Each observation adds another dimension to the Q-table. With six bins per observation, "
+                "two observations give 36 possible state rows and four give 1,296. With the same training "
+                "budget, the agent may visit each row less often. An extra signal can also supply useful "
+                "information. Pole angle shows which way the pole leans, while pole spin shows how it is "
+                "rotating. Use your results to see how much those signals helped in your runs."
+            ),
+            tone="success",
+        )
+        observation_reflection = render_reflective_checkin(
+            st,
+            key="observation_demo_takeaway",
+            title="Observation tradeoff",
+            prompt="Which of your three runs balanced longest? Use the table and give one reason extra observations can help or hurt Q-learning.",
+            placeholder="My longest run used… It balanced for…",
+            required=True,
+        )
+        observation_reflection_complete = bool(observation_reflection["complete"])
+
+    can_continue = trained_free and observation_reflection_complete
     back_column, next_column = st.columns(2)
     if back_column.button("Back", use_container_width=True):
         set_app_stage(st, "pendulum_intro")
@@ -3177,10 +3083,10 @@ def render_reward_design_exercise(st: Any) -> None:
         for signal in signals
     ]
 
-    # What the student has discovered so far (persists as they progress).
-    saw_penalty_fail = bool(st.session_state.get("reward_lesson_saw_penalty_fail"))
-    saw_alive_balance = bool(st.session_state.get("reward_lesson_saw_alive_balance"))
-    saw_lazy = bool(st.session_state.get("reward_lesson_saw_lazy"))
+    reward_runs = st.session_state.setdefault("reward_lesson_runs", {})
+    saw_penalty_fail = "penalty" in reward_runs
+    saw_alive_balance = "alive" in reward_runs
+    saw_lazy = "lazy" in reward_runs
 
     # Decide the current stage and show the matching prompt.
     if not saw_penalty_fail:
@@ -3202,11 +3108,9 @@ def render_reward_design_exercise(st: Any) -> None:
             st,
             step_label="Step 2 of 3 · Give it a reason to live",
             title="Now add a  + 1 · alive  term and train again.",
-            body="Your last reward was all penalties, so every extra step only made the total"
-            " <em>worse</em> &mdash; the agent&rsquo;s best move was to end the episode fast. Add a"
-            " <strong>+1 alive</strong> term so staying in the game finally pays. Now keeping the"
-            " pole up earns +1 each step, while drifting and rotating cost a little. Train and"
-            " compare.",
+            body="With penalties alone, ending the episode early can avoid more penalties. Add a"
+            " <strong>+1 alive</strong> term so the agent earns a point each step, while drifting"
+            " and rotating still cost points. Train and compare your results with Step 1.",
             tone="warn",
         )
     elif not saw_lazy:
@@ -3215,23 +3119,19 @@ def render_reward_design_exercise(st: Any) -> None:
             st,
             step_label="Step 3 of 3 · Push it further",
             title="Now turn the alive bonus way up — try + 10 or more — and train.",
-            body="A +1 alive bonus worked nicely. What happens if you make surviving worth a lot"
-            " more than the penalties &mdash; set the <strong>alive</strong> bonus to"
-            " <strong>+10 or more</strong>? <strong>Predict what the agent will do</strong>, then"
-            " train and watch closely.",
+            body="Keep the penalties and set the <strong>alive</strong> bonus to <strong>+10 or more</strong>."
+            " For this run, falling no longer ends a training episode, so the agent can keep earning"
+            " that bonus while the pole is down. <strong>Predict how it will behave</strong>, then train and compare.",
         )
     else:
         stage = "done"
-        render_guided_prompt(
-            st,
-            step_label="Nice work",
-            title="Reward design is a balancing act.",
-            body="Too few positives and the agent gives up to stop the penalties; too large a"
-            " survival bonus and it stops caring about doing the task well. A good reward keeps"
-            " those forces in tension. Continue when you are ready.",
-            tone="success",
-        )
 
+    st.caption(
+        f"Steps 1 and 2 train for {REWARD_LESSON_EPISODES:,} episodes, but a fall can end an episode "
+        f"after only a few steps. In Step 3, the simulation keeps running after the pole falls, "
+        f"so more episodes can reach the {DEMO_MAX_STEPS}-step limit. We use {REWARD_LESSON_FALL_ALLOWED_EPISODES} "
+        "episodes in Step 3 to limit how many steps the computer has to simulate. That is why its training curve is shorter."
+    )
     st.session_state.setdefault("reward_demo_builder_terms", [])
     component_value = drag_canvas_component(
         mode="reward",
@@ -3248,7 +3148,6 @@ def render_reward_design_exercise(st: Any) -> None:
     reward_tokens, demo_reward_terms = normalize_reward_builder_items(
         list(st.session_state["reward_demo_builder_terms"])
     )
-    alive_weight = _alive_factor(demo_reward_terms)
 
     # Validate the built reward against the current step BEFORE allowing a train,
     # so a wrong reward gets an immediate hint instead of a wasted run.
@@ -3279,7 +3178,8 @@ def render_reward_design_exercise(st: Any) -> None:
         # On the lazy-agent step, remove the early end-on-fall so the episode
         # always runs to full length. Now the alive bonus pays out every step
         # whether or not the pole is up, so the agent has no reason to balance.
-        no_early_end = stage == "lazy"
+        alive_bonus = _alive_factor(demo_reward_terms)
+        no_early_end = stage == "lazy" or (stage == "done" and alive_bonus >= 10)
         with st.spinner("Training a Q-learning agent with your reward..."):
             run_result = cached_controlled_demo_run(
                 st,
@@ -3288,134 +3188,64 @@ def render_reward_design_exercise(st: Any) -> None:
                 action_forces=ACTION_PRESETS["Standard left/right"],
                 seed=21,
                 reward_weights=reward_for_run,
-                episodes=REWARD_LESSON_EPISODES,
+                episodes=REWARD_LESSON_FALL_ALLOWED_EPISODES if no_early_end else REWARD_LESSON_EPISODES,
                 q_bins=REWARD_LESSON_Q_BINS,
                 learning_rate=REWARD_LESSON_LEARNING_RATE,
                 epsilon_min=REWARD_LESSON_EPSILON_MIN,
                 terminate_on_angle=not no_early_end,
+                compare_upright=True,
             )
-        run_result["alive_weight"] = alive_weight
+        run_result["alive_bonus"] = alive_bonus
         run_result["no_early_end"] = no_early_end
         st.session_state["reward_demo_playground_run"] = run_result
-        # The reward matched the step (validated above), so advance the lesson.
-        if stage == "penalty":
-            st.session_state["reward_lesson_saw_penalty_fail"] = True
-        elif stage == "alive":
-            st.session_state["reward_lesson_saw_alive_balance"] = True
-        elif stage == "lazy":
-            st.session_state["reward_lesson_saw_lazy"] = True
+        if stage != "done":
+            reward_runs[stage] = run_result
         request_streamlit_rerun(st)
 
     reward_run = st.session_state.get("reward_demo_playground_run")
-    if isinstance(reward_run, dict) and reward_run.get("gif_bytes"):
-        score = int(round(float(reward_run.get("score", 0.0))))
-        run_alive = float(reward_run.get("alive_weight", 0.0))
-        no_early_end = bool(reward_run.get("no_early_end"))
-        upright_frac = float(reward_run.get("upright_fraction", 0.0))
-        upright_pct = int(round(upright_frac * 100))
+    if isinstance(reward_run, dict) and "alive_bonus" in reward_run:
+        st.markdown("**Latest replay**")
+        st.caption(f"Pole upright for {reward_run['upright_fraction']:.0%} of this replay.")
+        if reward_run.get("gif_bytes"):
+            st.image(reward_run["gif_bytes"], width=380)
 
-        if no_early_end:
-            # Step count is meaningless here (the episode always runs full length),
-            # so report how much of the time the pole was actually upright.
-            st.markdown(
-                f'<div class="reward-slide-note"><strong>Your reward, trained:</strong> for this'
-                f' run the episode never ends early, even if the pole falls. The pole was actually'
-                f' upright only <strong>{upright_pct}%</strong> of the time.</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                f'<div class="reward-slide-note"><strong>Your reward, trained:</strong> the agent'
-                f' balanced for <strong>{score}</strong> steps (out of {DEMO_MAX_STEPS}).</div>',
-                unsafe_allow_html=True,
-            )
-        # For the lazy run we show the good-vs-lazy comparison below instead of a
-        # single clip, so skip the standalone gif here.
-        if not no_early_end:
-            st.image(reward_run["gif_bytes"], width="stretch")
+    st.subheader("Compare your three reward runs")
+    steps = (("penalty", "1. Penalties only"), ("alive", "2. +1 alive"), ("lazy", "3. Large alive bonus"))
+    rows = []
+    curves = {}
+    for key, label in steps:
+        recorded = reward_runs.get(key)
+        rows.append({
+            "Training session": label,
+            "Alive bonus": f"{recorded['alive_bonus']:g}" if recorded else "Awaiting training",
+            "Fall ends training episode?": ("No" if recorded["no_early_end"] else "Yes") if recorded else "—",
+            "Training episodes": f"{len(recorded['reward_curve']):,}" if recorded else "—",
+            "Pole upright in replay": f"{recorded['upright_fraction']:.0%}" if recorded else "—",
+        })
+        if recorded:
+            curves[label] = recorded["reward_curve"]
+    st.table(rows)
+    st.caption("Each replay uses the same starting tilt and allows the pole to fall. The table shows how often the pole stayed near upright in that replay.")
+    if curves:
+        pd = require_dependencies("pandas")["pandas"]
+        data = pd.DataFrame({label: pd.Series(values) for label, values in curves.items()})
+        data.index = pd.RangeIndex(1, len(data) + 1, name="Training episode")
+        st.markdown("**Reward per training episode**")
+        st.line_chart(data, height=260)
+        st.caption("Step 3 has a shorter line because it trains for fewer episodes. Each line uses its own reward formula. Use the upright percentages to compare balancing across runs.")
 
-        # Training curve: the total reward the agent collected each episode — the
-        # quantity it is actually trying to maximize. This is what reveals the
-        # consequences of the reward function you wrote.
-        curve = reward_run.get("reward_curve")
-        if isinstance(curve, list) and curve and not no_early_end:
-            st.caption(
-                "Total reward per episode over training (this is what the agent is"
-                " maximizing — watch whether your reward pushes it toward balancing):"
-            )
-            st.line_chart({"reward per episode": [float(v) for v in curve]}, height=200)
-
-        # Explain what just happened, matched to the run.
-        if no_early_end and run_alive >= 10:
-            st.warning(
-                "There it is. For this run we turned off the rule that ends the episode when the"
-                " pole falls — so the episode always runs the full length no matter what. Now the"
-                f" big alive bonus pays out every single step whether the pole is up or down, and"
-                f" the agent figured that out: it stopped balancing and just lets the pole swing"
-                f" around (upright only {upright_pct}% of the time), still raking in almost the"
-                f" same reward.\n\n"
-                "**This is the lazy-agent problem.** Normally the episode *cutting short* when the"
-                " pole falls is what made the alive bonus work — to keep earning +alive, the agent"
-                " *had* to keep the pole up, so the bonus quietly reinforced balancing. Remove that"
-                " cutoff, or make the bonus so large the penalties stop mattering, and the agent"
-                " gets paid for doing nothing — so the notebook raises the value of doing nothing."
-            )
-            # Side-by-side: the good +1-alive agent vs the lazy +10 agent, both
-            # rolled out in the SAME fall-allowed world.
-            with st.spinner("Training..."):
-                comparison = cached_lazy_comparison(st, seed=21)
-            st.markdown(
-                "**Same environment, both allowed to fall — compare them:**"
-            )
-            good_col, lazy_col = st.columns(2)
-            with good_col:
-                st.markdown(
-                    f'<div class="reward-slide-note"><strong>+1 alive</strong> (step 2):'
-                    f' upright <strong>{int(round(comparison["good_upright"] * 100))}%</strong>'
-                    f' of the time — it keeps balancing.</div>',
-                    unsafe_allow_html=True,
-                )
-                if comparison.get("good_gif"):
-                    st.image(comparison["good_gif"], width="stretch")
-                good_curve = comparison.get("good_curve")
-                if isinstance(good_curve, list) and good_curve:
-                    st.caption("Reward per episode while training:")
-                    st.line_chart({"+1 alive": [float(v) for v in good_curve]}, height=180)
-            with lazy_col:
-                st.markdown(
-                    f'<div class="reward-slide-note"><strong>+10 alive</strong> (lazy):'
-                    f' upright <strong>{int(round(comparison["lazy_upright"] * 100))}%</strong>'
-                    f' of the time — it lets the pole swing freely.</div>',
-                    unsafe_allow_html=True,
-                )
-                if comparison.get("lazy_gif"):
-                    st.image(comparison["lazy_gif"], width="stretch")
-                lazy_curve = comparison.get("lazy_curve")
-                if isinstance(lazy_curve, list) and lazy_curve:
-                    st.caption("Reward per episode while training:")
-                    st.line_chart({"+10 alive": [float(v) for v in lazy_curve]}, height=180)
-        elif run_alive <= 0 and score < 80:
-            st.warning(
-                "Look at the reward curve: it stays **negative and never climbs**. With an"
-                " all-penalty reward, every extra step only adds more negative reward, so the way"
-                " to lose the *fewest* points is to **let the pole fall right away** and end the"
-                " episode. Just like the grid game, the agent is maximizing the points exactly as"
-                " written — your reward nudges the notebook toward quitting fast. **Go to step 2"
-                " and add a +1 alive term.**"
-            )
-        elif 0 < run_alive <= 2 and score >= 80:
-            st.success(
-                "Now the curve climbs and the pole stays up. The **+1 alive** term means every"
-                " step in the game is worth more than the small penalties for drifting or"
-                " rotating. And because the episode **ends the moment the pole falls**, the only"
-                " way to keep collecting that +1 is to actually keep balancing — so the bonus"
-                " quietly nudges the notebook toward exactly the behavior you want."
-            )
-        else:
-            st.info(
-                f"Balanced for {score} steps. Keep adjusting the alive bonus and the penalties"
-                " to see how the balance of forces changes the behavior."
-            )
+    if saw_lazy:
+        render_guided_prompt(
+            st,
+            step_label="Nice work",
+            title="Reward design is a balancing act.",
+            body=(
+                "Penalties alone can favor ending the episode quickly. In Step 3, the larger bonus "
+                "keeps paying even after a fall because that training run continues. Compare the "
+                "curve with the replay results to see when earning reward and balancing come apart."
+            ),
+            tone="success",
+        )
 
 
 def render_reward_slideshow_page(st: Any) -> None:
@@ -3546,7 +3376,7 @@ def render_reward_slideshow_page(st: Any) -> None:
             st.markdown(f'<div class="reward-formula">{run["formula"]}</div>', unsafe_allow_html=True)
             st.markdown(f'<div class="reward-slide-note demo-caption">{run["description"]}</div>', unsafe_allow_html=True)
             if run["gif_bytes"]:
-                st.image(run["gif_bytes"], width="stretch")
+                st.image(run["gif_bytes"], width=380)
 
     reward_objective_check = render_reflective_checkin(
         st,
@@ -3670,12 +3500,21 @@ def render_reward_slideshow_page(st: Any) -> None:
     )
     render_reward_design_exercise(st)
 
+    loop_check = render_reflective_checkin(
+        st,
+        key="background_design_parts",
+        title="Connect the pendulum to the learning loop",
+        prompt=(
+            "Think back to the cart you moved and the reward examples above. Name one number "
+            "the agent observes, one action it can take, and one behavior a reward encourages."
+        ),
+        required=True,
+    )
+
     st.markdown(
         """
         <div class="reward-slide-lead">
-            Next, start the tutorial and use the full pendulum lab. You will get
-            observations, actions, reward blocks, starting states, and ethical
-            exploration all together.
+            Next, compare how two algorithms learn from these observations, actions, and rewards.
         </div>
         """,
         unsafe_allow_html=True,
@@ -3683,7 +3522,9 @@ def render_reward_slideshow_page(st: Any) -> None:
     back_column, next_column = st.columns(2)
     if back_column.button("Back", use_container_width=True):
         set_app_stage(st, "action_demo")
-    reward_reflections_complete = reward_objective_check["complete"] and reward_abs_check["complete"]
+    reward_reflections_complete = all(
+        check["complete"] for check in (reward_objective_check, reward_abs_check, loop_check)
+    )
     if next_column.button(
         "Continue",
         type="primary",
@@ -3692,7 +3533,7 @@ def render_reward_slideshow_page(st: Any) -> None:
     ):
         set_app_stage(st, "algorithm_demo")
     if not reward_reflections_complete:
-        st.caption("Answer both reward check-ins to continue.")
+        st.caption("Answer the three check-ins on this page to continue.")
 
 
 ALGO_DEMO_VERSION = "algo-demo-v1"
@@ -3934,15 +3775,25 @@ def render_algorithm_demo_page(st: Any) -> None:
         unsafe_allow_html=True,
     )
 
-    algorithm_size_check = render_reflective_checkin(
-        st,
-        key="algorithm_table_size",
-        title="Before you see the maps",
-        prompt="If a Q-table uses 8 buckets per observation, what happens to table size when you add one more observation?",
-        choices=("It adds 8x more state buckets", "It adds 1 more row", "It does not change"),
-        placeholder="Explain why the table grows that way.",
-        required=True,
-    )
+    correct_size_answer = "It has 8 times as many rows"
+    with st.form("algorithm_table_size_check", enter_to_submit=False):
+        algorithm_size_check = render_reflective_checkin(
+            st,
+            key="algorithm_table_size",
+            title="Check your understanding of Q-table size",
+            prompt="If a Q-table uses 8 buckets per observation, what happens to its number of rows when you add one more observation?",
+            choices=(correct_size_answer, "It adds one row", "It stays the same"),
+            note_label=None,
+        )
+        if st.form_submit_button("Check answer"):
+            st.session_state["algorithm_table_size_checked"] = algorithm_size_check["choice"]
+        checked_size_answer = st.session_state.get("algorithm_table_size_checked")
+        if checked_size_answer == correct_size_answer:
+            st.success("Correct. Each old row splits into 8 possible rows, one for each bucket of the new observation. For example, 8 rows become 64. The action columns stay the same.")
+        elif checked_size_answer:
+            st.warning("Try this example. With only pole angle, there are 8 possible angle buckets. If you also observe cart position, each of those 8 angle buckets can pair with any of 8 cart-position buckets. How many rows does 8 × 8 make, compared with the original 8?")
+        elif checked_size_answer is not None:
+            st.info("Choose an answer first.")
 
     st.subheader("The policy each one learned")
     st.markdown(
@@ -3990,6 +3841,7 @@ def render_algorithm_demo_page(st: Any) -> None:
         key="algorithm_policy_map_texture",
         title="Read the maps",
         prompt="Which policy map looks blockier, and what does that say about how the algorithm stores knowledge?",
+        note_label="What did you notice about the two policy maps?",
         placeholder="The blockier map is... because...",
         required=True,
     )
@@ -4010,7 +3862,7 @@ def render_algorithm_demo_page(st: Any) -> None:
     back_column, next_column = st.columns(2)
     if back_column.button("Back", use_container_width=True):
         set_app_stage(st, "reward_demo")
-    algorithm_reflections_complete = algorithm_size_check["complete"] and algorithm_map_check["complete"]
+    algorithm_reflections_complete = checked_size_answer == correct_size_answer and algorithm_map_check["complete"]
     if next_column.button(
         "Continue to lab",
         type="primary",
@@ -4019,7 +3871,7 @@ def render_algorithm_demo_page(st: Any) -> None:
     ):
         set_app_stage(st, "lab")
     if not algorithm_reflections_complete:
-        st.caption("Answer both algorithm check-ins to continue to the lab.")
+        st.caption("Check the Q-table answer and complete the policy-map reflection to continue to the lab.")
 
 
 def render_action_slideshow_page(st: Any) -> None:
@@ -4113,11 +3965,14 @@ def render_action_slideshow_page(st: Any) -> None:
     )
     render_grid_game_bridge(
         st,
-        title="Actions are the columns in the same notebook",
+        title="What the Q-table records about each move",
         body=(
-            "The grid notebook compared four columns: up, down, left, right. The pendulum "
-            "notebook compares force choices such as -10, 0, and +10. Q-learning can only "
-            "raise or lower the scores for actions that are actually in the menu."
+            "In the grid game, the arrow keys moved the robot up, down, left, or right on the "
+            "board. The agent's learning notebook, called a Q-table, stores a separate score "
+            "for each possible move. If the robot sees a spike to its right, look across the "
+            "row for that situation to compare the four move scores. Each score has a column "
+            "labeled with the move it belongs to. The pendulum uses the same kind of table. "
+            "Its choices are forces on the cart, such as push left (−10), coast (0), or push right (+10)."
         ),
     )
 
@@ -4190,18 +4045,12 @@ def render_action_slideshow_page(st: Any) -> None:
         unsafe_allow_html=True,
     )
 
-    # Track every distinct force menu the student has trained (keyed by the
-    # rounded force tuple) so we can both detect the required traits and count
-    # how many different menus they explored.
-    action_runs: dict[tuple[float, ...], float] = st.session_state.setdefault(
-        "action_demo_runs_done", {}
-    )
-    did_basic = any(sorted(menu) == [-10.0, 10.0] for menu in action_runs)
-    did_coast = any(any(abs(f) < 1e-6 for f in menu) for menu in action_runs)
-    did_large = any(any(abs(f) >= 15.0 for f in menu) for menu in action_runs)
-    did_free = len(action_runs) >= 4
+    action_runs = st.session_state.setdefault("action_demo_guided_runs", {})
+    did_basic = "basic" in action_runs
+    did_coast = "coast" in action_runs
+    did_large = "large" in action_runs
+    did_free = "free" in action_runs
 
-    action_reflection_complete = False
     if not did_basic:
         action_step = "basic"
     elif not did_coast:
@@ -4213,21 +4062,12 @@ def render_action_slideshow_page(st: Any) -> None:
     else:
         action_step = "done"
 
-    # Result of the last Train click: kept on screen until the next Train click
-    # overwrites it, so a "not yet" message stays put while the student retries.
-    feedback = st.session_state.get("action_demo_feedback")
-    if feedback:
-        if feedback.get("tone") == "success":
-            st.success(feedback["text"])
-        else:
-            st.warning(feedback["text"])
-
     if not did_basic:
         render_guided_prompt(
             st,
             step_label="Step 1 of 4 · Push or push",
-            title="Drag in just −10 and +10, then train.",
-            body="The agent can only shove left or shove right &mdash; it can never sit still."
+            title="Drag in Left push (−10) and Right push (+10), then train.",
+            body="The agent must choose a left or right push at every step."
             " <strong>Predict:</strong> how will the cart and pole look while it tries to"
             " balance? Then train.",
         )
@@ -4235,7 +4075,7 @@ def render_action_slideshow_page(st: Any) -> None:
         render_guided_prompt(
             st,
             step_label="Step 2 of 4 · Let it rest",
-            title="Add a 0 force (no push), then train again.",
+            title="Keep both pushes, add No push (0), then train again.",
             body="Now the agent can choose to do nothing. <strong>Predict:</strong> with a"
             " &lsquo;no push&rsquo; option, should it be able to stay still or coast more"
             " smoothly? Train and compare to step 1.",
@@ -4246,7 +4086,7 @@ def render_action_slideshow_page(st: Any) -> None:
             st,
             step_label="Step 3 of 4 · Go big",
             title="Now try some really large forces (±15 or more).",
-            body="Give the agent powerful shoves. <strong>Predict:</strong> will big forces help"
+            body="Edit the number beside a push in the canvas to −15 or +15. <strong>Predict:</strong> will big forces help"
             " it react faster, or make it overshoot and look jerky? Train and see.",
         )
     elif not did_free:
@@ -4257,28 +4097,6 @@ def render_action_slideshow_page(st: Any) -> None:
             body="Mix magnitudes and a rest option however you like. <strong>Say how you expect"
             " it to move</strong> before you train, then check yourself.",
         )
-    else:
-        render_guided_prompt(
-            st,
-            step_label="Nice work",
-            title="The actions you allow set the limits of what the agent can do.",
-            body="The agent can only ever pick from the forces you give it. If you never offer"
-            " a 0, it can never choose to stop pushing; if its only options are huge forces, it"
-            " can never make a gentle correction. The action menu defines the agent's whole"
-            " range of behavior &mdash; before it learns anything, you have already decided what"
-            " is possible. Continue to design the <strong>reward function</strong>.",
-            tone="success",
-        )
-        action_reflection = render_reflective_checkin(
-            st,
-            key="action_demo_takeaway",
-            title="Action space limits behavior",
-            prompt="What behavior is impossible if the action menu does not include 0?",
-            placeholder="Without a zero-force action, the agent can never...",
-            required=True,
-        )
-        action_reflection_complete = bool(action_reflection["complete"])
-
     playground_columns = st.columns([1, 1])
     with playground_columns[0]:
         if st.session_state.get("action_demo_builder_version") != "empty-v3":
@@ -4314,6 +4132,12 @@ def render_action_slideshow_page(st: Any) -> None:
             disabled=not action_forces,
         ):
             st.session_state["action_demo_train_requested"] = True
+        feedback = st.session_state.get("action_demo_feedback")
+        if feedback:
+            if feedback.get("tone") == "success":
+                st.success(feedback["text"])
+            else:
+                st.warning(feedback["text"])
 
     with playground_columns[1]:
         # Latch so the click survives the drag component's extra rerun. Only
@@ -4336,14 +4160,12 @@ def render_action_slideshow_page(st: Any) -> None:
                 )
             st.session_state["action_demo_playground_run"] = run_result
             menu_key = tuple(round(float(force), 3) for force in forces_for_run)
-            already_seen = menu_key in action_runs
-            action_runs[menu_key] = float(run_result.get("score", 0.0))
+            already_seen = any(menu_key == row["forces"] for row in action_runs.values())
 
             # Check this run against the step the student was on.
             shown = ", ".join(f"{f:g}" for f in forces_for_run)
-            has_zero = any(abs(f) < 1e-6 for f in menu_key)
             has_large = any(abs(f) >= 15.0 for f in menu_key)
-            is_basic = sorted(menu_key) == [-10.0, 10.0]
+            is_basic = menu_key == (-10.0, 10.0)
             if action_step == "basic":
                 if is_basic:
                     msg = (f"✓ Step 1 complete — you trained with just −10 and +10 ({shown}). "
@@ -4354,13 +4176,13 @@ def render_action_slideshow_page(st: Any) -> None:
                            "+10 — clear the box and drag in only those two, then train.")
                     tone = "warn"
             elif action_step == "coast":
-                if has_zero:
+                if menu_key == (-10.0, 0.0, 10.0):
                     msg = (f"✓ Step 2 complete — your menu includes a 0 no-push ({shown}). "
                            "Now try some really large forces (±15+) for step 3.")
                     tone = "success"
                 else:
-                    msg = (f"Not step 2 yet: {shown} has no rest option. Add a 0 force so the "
-                           "agent can choose not to push, then train.")
+                    msg = (f"Not step 2 yet: you used {shown}. Keep Left push (−10) and Right push (+10) "
+                           "and add No push (0), then train again.")
                     tone = "warn"
             elif action_step == "large":
                 if has_large:
@@ -4374,7 +4196,7 @@ def render_action_slideshow_page(st: Any) -> None:
             elif action_step == "free":
                 if not already_seen:
                     msg = (f"✓ Step 4 complete — you designed a new menu ({shown}). "
-                           "All experiments done; continue to the reward function.")
+                           "Read the takeaway and answer the reflection below.")
                     tone = "success"
                 else:
                     msg = (f"That menu ({shown}) was already trained. Step 4 needs a NEW, "
@@ -4383,6 +4205,8 @@ def render_action_slideshow_page(st: Any) -> None:
             else:
                 msg = f"Trained with {shown}. You've finished all four experiments — explore freely."
                 tone = "success"
+            if tone == "success" and action_step != "done":
+                action_runs[action_step] = {"forces": menu_key, "score": float(run_result["score"])}
             st.session_state["action_demo_feedback"] = {"text": msg, "tone": tone}
             request_streamlit_rerun(st)
         run = st.session_state.get("action_demo_playground_run")
@@ -4404,7 +4228,42 @@ def render_action_slideshow_page(st: Any) -> None:
         else:
             st.info("Train once to see this action space in action.")
 
-    can_continue = did_basic and did_coast and did_large and did_free and action_reflection_complete
+    st.subheader("Compare your four action runs")
+    rows = []
+    for key, label in (("basic", "1. Left and right pushes"), ("coast", "2. Add no push"),
+                       ("large", "3. Try a stronger push"), ("free", "4. Your own force menu")):
+        recorded = action_runs.get(key)
+        rows.append({
+            "Training session": label,
+            "Allowed forces": ", ".join(f"{force:+g}" if force else "0" for force in recorded["forces"]) if recorded else "Awaiting training",
+            "Balanced steps": f"{round(recorded['score'])} of {DEMO_MAX_STEPS}" if recorded else "—",
+        })
+    st.table(rows)
+
+    action_reflection_complete = False
+    if action_step == "done":
+        render_guided_prompt(
+            st,
+            step_label="Nice work",
+            title="The actions you allow set the limits of what the agent can do.",
+            body="The agent can only ever pick from the forces you give it. If you never offer"
+            " a 0, it can never choose to stop pushing; if its only options are huge forces, it"
+            " can never make a gentle correction. The action menu defines the agent's whole"
+            " range of behavior &mdash; before it learns anything, you have already decided what"
+            " is possible.",
+            tone="success",
+        )
+        action_reflection = render_reflective_checkin(
+            st,
+            key="action_demo_takeaway",
+            title="Action space limits behavior",
+            prompt="What behavior is impossible if the action menu does not include 0?",
+            placeholder="Without a zero-force action, the agent can never...",
+            required=True,
+        )
+        action_reflection_complete = bool(action_reflection["complete"])
+
+    can_continue = action_step == "done" and action_reflection_complete
     back_column, next_column = st.columns(2)
     if back_column.button("Back", use_container_width=True):
         set_app_stage(st, "observation_demo")
@@ -4418,32 +4277,12 @@ def render_action_slideshow_page(st: Any) -> None:
         set_app_stage(st, "reward_demo")
     if not can_continue:
         st.caption("Run all four experiments and answer the action check-in to continue.")
-    if not can_continue:
-        st.caption("Run all four experiments above to continue.")
-
-
-def render_tutorial_choice_page(st: Any) -> None:
-    st.title("Choose Your Path")
-    st.caption("Start with a guided walk-through, or jump straight into the lab.")
-
-    start_column, skip_column = st.columns(2)
-    with start_column:
-        st.subheader("Start tutorial")
-        st.write("Move through the page section by section and connect each control to the RL loop.")
-        if st.button("Start tutorial", type="primary", use_container_width=True):
-            st.session_state["tutorial_enabled"] = True
-            st.session_state["tutorial_step"] = 0
-            set_app_stage(st, "lab")
-    with skip_column:
-        st.subheader("Skip tutorial")
-        st.write("Open the full activity immediately. You can turn the tutorial on later at the top.")
-        if st.button("Skip", use_container_width=True):
-            st.session_state["tutorial_enabled"] = False
-            set_app_stage(st, "lab")
 
 
 def render_tutorial_anchor(st: Any, target: str) -> None:
     st.markdown(f'<span id="tutorial-{target}"></span>', unsafe_allow_html=True)
+    if st.session_state.get("scrolling_to_page_start", False):
+        return
     step = active_tutorial_step(st)
     pending_target = str(st.session_state.get("tutorial_scroll_target", ""))
     should_scroll = (step is not None and step["target"] == target) or pending_target == target
@@ -4550,9 +4389,33 @@ def is_network_url_session(st: Any) -> bool:
     return host not in {"", "localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
 
-def sidebar_settings(st: Any, forced_algorithm: str | None = None) -> TrainSettings:
+def mission_two_training_settings() -> TrainSettings:
+    """Keep the DQN training budget and optimizer fixed for the design mission."""
+    return TrainSettings(
+        algorithm="DQN",
+        episodes=170,
+        max_steps=300,
+        learning_rate=0.002,
+        gamma=0.99,
+        epsilon=0.8,
+        epsilon_min=0.05,
+        seed=7,
+        batch_size=64,
+        hidden_size=64,
+        target_update=10,
+        update_every=2,
+        parallel_envs=4,
+    )
+
+
+def sidebar_settings(
+    st: Any, forced_algorithm: str | None = None, *, mission_id: str | None = None
+) -> TrainSettings:
     render_tutorial_anchor(st, "training")
     st.sidebar.header("Training")
+    if mission_id == "mission_2":
+        st.sidebar.info("Mission 2 uses fixed DQN training settings.")
+        return mission_two_training_settings()
     if forced_algorithm is not None:
         algorithm = forced_algorithm
         st.sidebar.info(f"This mission requires: **{forced_algorithm}**")
@@ -4864,9 +4727,9 @@ def parse_action_forces(text: str) -> tuple[float, ...]:
 
 def action_builder_pool() -> list[dict[str, Any]]:
     return [
-        {"id": "force:left", "label": "Left push", "group": "Force bubbles", "default_force": -10.0},
-        {"id": "force:none", "label": "No push", "group": "Force bubbles", "default_force": 0.0},
-        {"id": "force:right", "label": "Right push", "group": "Force bubbles", "default_force": 10.0},
+        {"id": "force:left", "label": "Left push (−10)", "group": "Force bubbles", "default_force": -10.0},
+        {"id": "force:none", "label": "No push (0)", "group": "Force bubbles", "default_force": 0.0},
+        {"id": "force:right", "label": "Right push (+10)", "group": "Force bubbles", "default_force": 10.0},
     ]
 
 
@@ -4967,11 +4830,11 @@ def behavior_controls(
     render_tutorial_callout(st, "observation_action")
     render_grid_game_bridge(
         st,
-        title="You are choosing the notebook's rows and columns",
+        title="What the agent knows and what it can do",
         body=(
-            "The grid game's rows were local views and its columns were arrow moves. "
-            "Here, the rows are the observation signals you drag in, and the columns are "
-            "the force actions you allow. Training fills in which force is best for each row."
+            "In the Q-table, each row represents a situation the agent can distinguish using "
+            "the observations you give it. Each column holds the score for one allowed force. "
+            "Training updates those scores so the agent can choose a force for the situation it observes."
         ),
     )
 
@@ -5317,6 +5180,7 @@ def intro_demo_gif(st: Any) -> bytes:
 def replay_signature(result: TrainingResult) -> tuple[Any, ...]:
     """Identify the trained policy that a cached replay belongs to."""
     return (
+        "full-episode-v1",
         result.label,
         result.algorithm,
         len(result.returns),
@@ -5363,7 +5227,7 @@ def build_replay_cache(result: TrainingResult) -> dict[str, Any]:
         result,
         seed=result.settings.seed + 1000,
         render=True,
-        sleep_limit=180,
+        frame_stride=2,
     )
     frames = overlay_ethical_marker(frames, result.settings)
     return {
@@ -5371,7 +5235,7 @@ def build_replay_cache(result: TrainingResult) -> dict[str, Any]:
         "shaped": shaped,
         "env_score": env_score,
         "length": length,
-        "gif_bytes": frames_to_gif(frames) if frames else b"",
+        "gif_bytes": frames_to_gif(frames, fps=15) if frames else b"",
     }
 
 
@@ -5399,21 +5263,13 @@ def render_evaluation(st: Any, result: TrainingResult) -> dict[str, Any]:
     c2.metric("Shaped reward", f"{replay['shaped']:.1f}")
     c3.metric("Steps", f"{replay['length']}")
     st.caption(
-        "CartPole score is the number of time steps the pole stays balanced. "
-        "Shaped reward is the signal that nudged the notebook during training."
+        "CartPole score counts the steps the agent survived in this episode. "
+        "Shaped reward is the total points it earned under your reward function."
     )
 
     if replay["gif_bytes"]:
-        st.image(replay["gif_bytes"], width="stretch")
-    replay_check = render_reflective_checkin(
-        st,
-            key=f"evaluation_replay_curve_{result.algorithm}_{len(result.returns)}",
-            title="Replay as evidence",
-            prompt="Did the replay behavior match the reward curve, like the grid-game score graph matched a better policy? What evidence supports your answer?",
-            placeholder="The score graph showed... and the replay showed...",
-            required=True,
-        )
-    return replay_check
+        st.image(replay["gif_bytes"], width=360)
+    return replay
 
 
 def render_policy_visualization(st: Any, results: list[TrainingResult]) -> dict[str, Any]:
@@ -6212,11 +6068,19 @@ def autosave_checked_mission(
     return target
 
 
-def mark_mission_complete(st: Any, mission_id: str) -> None:
+def advance_mission(st: Any, mission_id: str) -> None:
     progress = list(st.session_state.get("mission_progress", []))
     if mission_id not in progress:
         progress.append(mission_id)
         st.session_state["mission_progress"] = progress
+    if st.session_state.get("mission_override") == mission_id:
+        next_index = MISSION_ORDER.index(mission_id) + 1
+        st.session_state["mission_override"] = (*MISSION_ORDER, "bonus")[next_index]
+    # The trained policy belongs to the mission whose controls produced it.
+    st.session_state.pop("results", None)
+    st.session_state.pop("latest_replay", None)
+    st.session_state.pop("results_view", None)
+    set_app_stage(st, "lab")
 
 
 def render_instructor_controls(st: Any) -> None:
@@ -6442,14 +6306,17 @@ def render_mission_check(
             passed, message, metrics = mission_check_result(mission_id, latest, weights)
             st.session_state[f"{mission_id}_metrics"] = metrics
             st.session_state[f"{mission_id}_passed"] = passed
-            (st.success if passed else st.error)(message)
+            if not passed:
+                st.error(message)
     if latest is not None and not reflections_ready:
         st.caption("Answer the replay and policy-map check-ins above before running the mission check.")
 
     metrics = st.session_state.get(f"{mission_id}_metrics")
     if st.session_state.get(f"{mission_id}_passed") and metrics and latest is not None:
-        if metrics.get("gif_bytes"):
-            st.image(metrics["gif_bytes"], width="stretch")
+        summary = f"Mission passed. The agent balanced for {metrics['steps']} steps."
+        if mission_id == "mission_2":
+            summary += f" The cart’s average distance from center was {metrics['mean_abs_cart_fraction']:.0%} of the half-track."
+        st.success(summary)
         identity = render_student_identity(st)
         explanations = render_mission_explanations(st, mission_id)
         explanations_complete = all(value.strip() for value in explanations.values())
@@ -6478,14 +6345,7 @@ def render_mission_check(
             key=f"save_{mission_id}",
             disabled=not explanations_complete,
         ):
-            mark_mission_complete(st, mission_id)
-            # A trained policy belongs to the mission whose controls produced it.
-            # Start the next mission with an empty workspace so an old replay is
-            # never displayed or accidentally checked against new requirements.
-            st.session_state.pop("results", None)
-            st.session_state.pop("latest_replay", None)
-            st.session_state.pop("results_view", None)
-            st.rerun()
+            advance_mission(st, mission_id)
 
 
 def mission_check_result(
@@ -6575,7 +6435,10 @@ def run_streamlit_app() -> None:
     context = mission_context(st)
     render_mission_header(st, context)
 
-    settings = sidebar_settings(st, forced_algorithm=context["forced_algorithm"])
+    settings = sidebar_settings(st, forced_algorithm=context["forced_algorithm"], mission_id=context["id"])
+    if context["id"] == "mission_2":
+        st.write("Design the observations, force choices, and reward in the three canvases below, then train and check the result. The lab uses the same DQN training setup for every Mission 2 run so you can compare what changes when you revise your design.")
+        st.caption(f"Each run trains for {settings.episodes} episodes and may take a few minutes. Look for at least 100 balanced steps and an average cart offset below 25% of the half-track.")
     ethical_reflection_ready = True
     if context["show_ethical"]:
         ethical_controls(st, settings, locked=bool(context.get("locked_ethical", False)))
@@ -6708,8 +6571,7 @@ def run_streamlit_app() -> None:
         sync_tutorial_results_view(st, True)
         # Show everything a completed training produced at once: the learned-policy
         # replay, the learning curve + metrics, and the policy map.
-        replay_check = render_evaluation(st, results[-1])
-        replay = st.session_state.get("latest_replay", {})
+        replay = render_evaluation(st, results[-1])
         if isinstance(replay, dict):
             run_path = autosave_training_run(st, context["id"], results[-1], replay)
             autosave_error = st.session_state.get("_submission_autosave_error")
@@ -6724,6 +6586,16 @@ def run_streamlit_app() -> None:
         render_tutorial_callout(st, "curve")
         st.subheader("Learning curve")
         st.pyplot(make_learning_curve(results), width="stretch")
+        latest = results[-1]
+        replay_check = render_reflective_checkin(
+            st,
+            key=f"evaluation_replay_curve_{latest.algorithm}_{len(latest.returns)}",
+            title="Compare the replay with training",
+            prompt="Look at the CartPole score graph near the end of training. Did the agent balance for about as long in the replay? Use one detail you saw in the replay and one result from the graph.",
+            note_label="What did the replay and the graph show?",
+            placeholder="Late in training… In the replay…",
+            required=True,
+        )
         render_metrics(st, results)
         policy_check = render_policy_visualization(st, results)
         reflections_ready = bool(

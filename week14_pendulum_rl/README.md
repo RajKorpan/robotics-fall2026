@@ -54,6 +54,7 @@ That command runs tiny Q-learning and DQN training jobs without opening the web 
 ## Student Submissions
 
 Students should run the app from a cloned repo and complete the missions locally.
+Mission 2 uses fixed DQN training settings. Use the observation, action, and reward canvases to design and compare runs.
 There is no GIF upload or manual save step. The app automatically saves written
 responses throughout the activity and saves the actual replay GIF after every
 training run. A checked mission is kept current as the student completes its
